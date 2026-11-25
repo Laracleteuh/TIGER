@@ -8,13 +8,13 @@
 #include <avr/sleep.h>
 
 /* Sécurité anti-watchdog */
-#ifdef __cplusplus                                                                        // --C
+#ifdef __cplusplus
 extern "C" {
 #endif
 void wdt_init(void) __attribute__((naked, used, section(".init3")));
 void wdt_init(void) {
-    MCUSR = 0;
-    wdt_disable();
+  MCUSR = 0;
+  wdt_disable();
 }
 #ifdef __cplusplus
 }
@@ -56,6 +56,13 @@ SemaphoreHandle_t serialMutex = NULL;
 static volatile bool  g_failsafeHt10 = true;
 static volatile bool  g_failsafeHt06 = true;
 static volatile float g_safetyFactor = 0.0f;
+
+/* Gaz HT10 : 1000 us = 0 %, 2000 us = 100 %, sans zone morte */
+static int gazToPercent(int us) {
+  float usNonInverted = 0.0f;
+  usNonInverted = map(us, 1000, 2000, 0, 100);
+  return map(usNonInverted, 0, 100, 100, 0);
+}
 
 /* Définitions des tâches FreeRTOS */
 
@@ -114,7 +121,7 @@ void TaskTraction(void *pvParameters) {
     if (!failsafe) {
       float userMaxSpeed = getBluetoothSpeedLimit();
       float totalFactor = safetyFactor * userMaxSpeed;
-      speed = rcToSpeed(rc.speedRaw) * totalFactor;
+      speed = gazToPercent(rc.speedRaw) * totalFactor;
       steering = rcToSpeed(rc.steerRaw) * totalFactor;
     }
 
@@ -240,7 +247,7 @@ void setup() {
   serialMutex = xSemaphoreCreateMutex();
 
   if (spiMutex == NULL || stateMutex == NULL || serialMutex == NULL) {
-    Serial.println(F("E0RTOS - echec creation des mutex. Arret."));           // SM
+    Serial.println(F("E0RTOS - echec creation des mutex. Arret."));    // SM
     while (1) {}
   }
 
@@ -270,13 +277,13 @@ void setup() {
   /* Gestion d'erreur de création des tâches */
   if (okCommunication != pdPASS || okSafety != pdPASS || okTraction != pdPASS ||
       okTourelle != pdPASS || okAdmin != pdPASS || okTemperature != pdPASS) {
-    Serial.print(F("E0RTOS - echec creation tache(s) : "));                        // SM
-    if (okCommunication != pdPASS) Serial.print(F("Communication "));              // SM
-    if (okSafety != pdPASS)        Serial.print(F("Safety "));                     // SM
-    if (okTraction != pdPASS)      Serial.print(F("Traction "));                   // SM
-    if (okTourelle != pdPASS)      Serial.print(F("Tourelle "));                   // SM
-    if (okAdmin != pdPASS)         Serial.print(F("Admin "));                      // SM
-    if (okTemperature != pdPASS)   Serial.print(F("Temperature "));                // SM
+    Serial.print(F("E0RTOS - echec creation tache(s) : "));                  // SM
+    if (okCommunication != pdPASS) Serial.print(F("Communication "));        // SM
+    if (okSafety != pdPASS)        Serial.print(F("Safety "));               // SM
+    if (okTraction != pdPASS)      Serial.print(F("Traction "));             // SM
+    if (okTourelle != pdPASS)      Serial.print(F("Tourelle "));             // SM
+    if (okAdmin != pdPASS)         Serial.print(F("Admin "));                // SM
+    if (okTemperature != pdPASS)   Serial.print(F("Temperature "));          // SM
     Serial.println();
     while (1) {}
   }

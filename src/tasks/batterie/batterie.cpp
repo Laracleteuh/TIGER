@@ -30,12 +30,12 @@ static const LutPoint MAIN_BATT_LUT[] PROGMEM = {
 static const uint8_t MAIN_BATT_LUT_SIZE = sizeof(MAIN_BATT_LUT) / sizeof(MAIN_BATT_LUT[0]);
 
 void setupBatterie() {
-  pinMode(MAIN_BATTERY_PIN, INPUT);
+  pinMode(MAIN_BATTERY_PIN, INPUT_PULLUP);
   emaInit(emaMain, 4);
   adcMainFiltered = emaUpdate(emaMain, analogRead(MAIN_BATTERY_PIN));
 
 #if HW_HAS_TURRET_BATTERY
-  pinMode(TURRET_BATTERY_PIN, INPUT);
+  pinMode(TURRET_BATTERY_PIN, INPUT_PULLUP);
   emaInit(emaTurret, 4);
   adcTurretFiltered = emaUpdate(emaTurret, analogRead(TURRET_BATTERY_PIN));
 #endif
