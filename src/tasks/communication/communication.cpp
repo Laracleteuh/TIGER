@@ -18,9 +18,6 @@
 
 #define BT_BAUD 9600
 
-// Duree de la phase de demarrage des ventilateurs a 100 % (hypothese : 5 s, a ajuster)
-#define FAN_BOOT_FULL_MS 5000UL
-
 static bool setupIsComplete = false;
 static TickType_t lastTempSendTick = 0;
 
@@ -34,17 +31,6 @@ const char* modeVentilation = "OFF";
 int vitesseActuellePourcent = 0;
 int dynTempMin = 25;
 int dynTempMax = 45;
-
-// Zone du switch SWD (ventilation) : le switch est maitre, l'app peut imposer un mode
-// jusqu'au prochain changement de zone de SWD.
-enum SwdZone : uint8_t { SWD_ZONE_OFF = 0, SWD_ZONE_MANUAL = 1, SWD_ZONE_AUTO = 2 };
-static uint8_t lastSwdZone = 0xFF;          // 0xFF = aucune zone encore lue
-static const char* fanOverrideMode = NULL;  // NULL = pas de demande de l'app
-
-// Demarrage : 100 % pendant FAN_BOOT_FULL_MS, puis AUTO, jusqu'au premier changement de SWD
-static bool fanBootStarted = false;
-static bool fanBootActive = false;
-static TickType_t fanBootStartTick = 0;
 #endif
 
 #if HW_HAS_TEMPERATURE
@@ -133,48 +119,6 @@ static void dispatch(const CmdTable* tablePtr, char* buffer, Print& out) {
     out.println((const __FlashStringHelper*)table.unknownMsg);
   }
 }
-
-// ---------------------------------------------------------------------------------------------
-// Trame de telemetrie (BT uniquement)
-// Format : TM,<temp C>,<batt principale %>,<batt tourelle %>,<courant A>,<limite vitesse %>,<mode ventilation>
-// Un champ vide signifie capteur absent ou mesure invalide.
-// Modes ventilation possibles : OFF, MANUAL, AUTO, BOOT
-// ---------------------------------------------------------------------------------------------
-#if HW_HAS_BT_HM10
-static void sendTelemetryFrame(Print& out) {
-  out.print(F("TM,"));
-
-#if HW_HAS_TEMPERATURE
-  if (!isnan(lastKnownTempC)) {
-    out.print(lastKnownTempC, 1);
-  }
-#endif
-  out.print(',');
-
-  out.print(getBatteryPercentage(MAIN_BATTERY_PIN));
-  out.print(',');
-
-#if HW_HAS_TURRET_BATTERY
-  out.print(getBatteryPercentage(TURRET_BATTERY_PIN));
-#endif
-  out.print(',');
-
-#if HW_HAS_CURRENT_SENSOR
-  out.print(getCurrentAmps(), 1);
-#endif
-  out.print(',');
-
-  out.print(static_cast<int>(btSpeedLimit * 100.0f + 0.5f));
-  out.print(',');
-
-#if HW_HAS_FAN_PWM
-  out.print(modeVentilation);
-#else
-  out.print(F("NA"));
-#endif
-  out.println();
-}
-#endif
 
 // ---------------------------------------------------------------------------------------------
 // Handlers
@@ -391,8 +335,6 @@ static void cmdFanSpdSet(char* arg, Print& out) {
     out.println(F("E0FS - cannot set fan speed in AUTO mode."));
   } else if (strcmp(modeVentilation, "OFF") == 0) {
     out.println(F("E0FS - cannot set fan speed when fans are OFF."));
-  } else if (strcmp(modeVentilation, "BOOT") == 0) {
-    out.println(F("E0FS - cannot set fan speed during startup (BOOT)."));
   } else if (strcmp(modeVentilation, "MANUAL") == 0) {
     if (val >= 0 && val <= 100) {
       manualFanSpeedPercent = val;
@@ -402,33 +344,27 @@ static void cmdFanSpdSet(char* arg, Print& out) {
     } else {
       out.println(F("E0FS - invalid fanspd value"));
     }
-  } else {
-    out.println(F("E0FS - fan speed only settable in MANUAL mode."));
   }
 }
 
 static void cmdFanCtrlShow(char*, Print& out) {
   out.print(F("I0FC - current fan control mode: "));
   out.println(modeVentilation);
-  out.print(F("I0FC - source: "));
-  out.println(fanOverrideMode ? F("app (annule au prochain changement de SWD)") : F("switch SWD / demarrage"));
 }
 
-// Les handlers ne changent pas la sortie directement : ils posent une demande,
-// appliquee par updateCommunication() dans le meme cycle.
 static void cmdFanCtrlAuto(char*, Print& out) {
-  fanOverrideMode = "AUTO";
-  out.println(F("I0FC - fan control mode set to AUTO (app)"));
+  modeVentilation = "AUTO";
+  out.println(F("I0FC - fan control mode set to AUTO"));
 }
 
 static void cmdFanCtrlManual(char*, Print& out) {
-  fanOverrideMode = "MANUAL";
-  out.println(F("I0FC - fan control mode set to MANUAL (app)"));
+  modeVentilation = "MANUAL";
+  out.println(F("I0FC - fan control mode set to MANUAL"));
 }
 
 static void cmdFanCtrlOff(char*, Print& out) {
-  fanOverrideMode = "OFF";
-  out.println(F("I0FC - fan control mode set to OFF (app)"));
+  modeVentilation = "OFF";
+  out.println(F("I0FC - fan control mode set to OFF"));
 }
 #endif // HW_HAS_FAN_PWM
 
@@ -501,7 +437,6 @@ static void cmdReset(char*, Print& out) {
   btSpeedLimit = 1.0f;
 #if HW_HAS_FAN_PWM
   manualFanSpeedPercent = 0;
-  fanOverrideMode = NULL;   // rend la main au switch SWD
 #endif
   out.println(F("default values restored"));
 }
@@ -730,7 +665,7 @@ static const Command TOP_CMDS[] PROGMEM = {
 static const CmdTable TOP_TABLE PROGMEM = { TOP_CMDS, TABLE_SIZE(TOP_CMDS), NULL, cmdUnknown };
 
 // ---------------------------------------------------------------------------------------------
-// Point d'entree unique
+// Point d'entrée unique
 // ---------------------------------------------------------------------------------------------
 static void processCommand(char* buffer, Print& out) {
   if (isAdminCommand(buffer) && !isAdminUnlocked()) {
@@ -739,53 +674,6 @@ static void processCommand(char* buffer, Print& out) {
   }
   dispatch(&TOP_TABLE, buffer, out);
 }
-
-// ---------------------------------------------------------------------------------------------
-// Ventilation : sortie PWM selon le mode demande
-// ---------------------------------------------------------------------------------------------
-#if HW_HAS_FAN_PWM
-enum SwdZoneTag {};  // reserve, evite un conflit de nom avec SwdZone
-
-static void applyFanOutput(const char* mode) {
-  if (strcmp(mode, "OFF") == 0) {
-    OCR2B = 0;
-    vitesseActuellePourcent = 0;
-  } else if (strcmp(mode, "MANUAL") == 0) {
-    OCR2B = constrain(map(manualFanSpeedPercent, 0, 100, 0, 79), 0, 79);
-    vitesseActuellePourcent = manualFanSpeedPercent;
-  } else if (strcmp(mode, "BOOT") == 0) {
-    OCR2B = 79;
-    vitesseActuellePourcent = 100;
-  } else {  // AUTO
-#if HW_HAS_TEMPERATURE
-    if (!isnan(lastKnownTempC)) {
-      int fanAutoSpeed = map((int)lastKnownTempC, dynTempMin, dynTempMax, 0, 79);
-      OCR2B = constrain(fanAutoSpeed, 0, 79);
-    } else {
-      OCR2B = 40;
-    }
-#else
-    OCR2B = 40;
-#endif
-    vitesseActuellePourcent = map(OCR2B, 0, 79, 0, 100);
-  }
-  modeVentilation = mode;
-}
-
-static const char* swdZoneModeName(SwdZone zone) {
-  switch (zone) {
-    case SWD_ZONE_OFF:    return "OFF";
-    case SWD_ZONE_MANUAL: return "MANUAL";
-    default:              return "AUTO";
-  }
-}
-
-static SwdZone swdZoneFromRaw(int swdRaw) {
-  if (swdRaw < 1250) return SWD_ZONE_OFF;
-  if (swdRaw <= 1750) return SWD_ZONE_MANUAL;
-  return SWD_ZONE_AUTO;
-}
-#endif
 
 void setupCommunication() {
 #if HW_HAS_BT_HM10
@@ -797,6 +685,61 @@ void setupCommunication() {
   Serial.println(F("Module Communication (Serie USB uniquement) pret. Tapez vos commandes."));
 #endif
 }
+
+// ---------------------------------------------------------------------------------------------
+// Télémétrie TM (protocole v1.1)
+// Format : TM,<temp>,<batt_main>,<batt_tur>,<courant>,<mode>,<vitesse>\n
+// Champs absents : temp = NAN, batt_tur = -1, courant = -1, mode = -, vitesse = -1
+// Aucune attente : écritures séquentielles sur BT_SERIAL.
+// ---------------------------------------------------------------------------------------------
+#if HW_HAS_BT_HM10
+static void sendTelemetryTM() {
+  BT_SERIAL.print(F("TM,"));
+
+  /* temp */
+#if HW_HAS_TEMPERATURE
+  if (!isnan(lastKnownTempC)) {
+    BT_SERIAL.print(lastKnownTempC, 1);
+  } else {
+    BT_SERIAL.print(F("NAN"));
+  }
+#else
+  BT_SERIAL.print(F("NAN"));
+#endif
+  BT_SERIAL.print(',');
+
+  /* batt_main */
+  BT_SERIAL.print(getBatteryPercentage(MAIN_BATTERY_PIN));
+  BT_SERIAL.print(',');
+
+  /* batt_tur */
+#if HW_HAS_TURRET_BATTERY
+  BT_SERIAL.print(getBatteryPercentage(TURRET_BATTERY_PIN));
+#else
+  BT_SERIAL.print(-1);
+#endif
+  BT_SERIAL.print(',');
+
+  /* courant */
+#if HW_HAS_CURRENT_SENSOR
+  BT_SERIAL.print(getCurrentAmps(), 1);
+#else
+  BT_SERIAL.print(-1);
+#endif
+  BT_SERIAL.print(',');
+
+  /* mode et vitesse */
+#if HW_HAS_FAN_PWM
+  BT_SERIAL.print(modeVentilation);
+  BT_SERIAL.print(',');
+  BT_SERIAL.print(vitesseActuellePourcent);
+#else
+  BT_SERIAL.print(F("-,-1"));
+#endif
+
+  BT_SERIAL.print('\n');
+}
+#endif
 
 void updateCommunication(int swdRaw) {
   TickType_t currentTick = xTaskGetTickCount();
@@ -850,33 +793,29 @@ void updateCommunication(int swdRaw) {
 #endif
 
 #if HW_HAS_FAN_PWM
-  SwdZone zone = swdZoneFromRaw(swdRaw);
-
-  // Premier cycle : demarrage des ventilateurs (100 % puis AUTO)
-  if (!fanBootStarted) {
-    fanBootStarted = true;
-    fanBootActive = true;
-    fanBootStartTick = currentTick;
-    lastSwdZone = (uint8_t)zone;
-  }
-
-  // Le switch SWD est maitre : tout changement de zone met fin au demarrage
-  // et annule la demande de l'app.
-  if ((uint8_t)zone != lastSwdZone) {
-    lastSwdZone = (uint8_t)zone;
-    fanOverrideMode = NULL;
-    fanBootActive = false;
-  }
-
-  const char* mode;
-  if (fanOverrideMode != NULL) {
-    mode = fanOverrideMode;
-  } else if (fanBootActive) {
-    mode = ((currentTick - fanBootStartTick) * portTICK_PERIOD_MS < FAN_BOOT_FULL_MS) ? "BOOT" : "AUTO";
+  if (swdRaw < 1250) {
+    OCR2B = 0;
+    modeVentilation = "OFF";
+    vitesseActuellePourcent = 0;
+  } else if (swdRaw >= 1250 && swdRaw <= 1750) {
+    int pwmValue = map(manualFanSpeedPercent, 0, 100, 0, 79);
+    OCR2B = constrain(pwmValue, 0, 79);
+    modeVentilation = "MANUAL";
+    vitesseActuellePourcent = manualFanSpeedPercent;
   } else {
-    mode = swdZoneModeName(zone);
+    modeVentilation = "AUTO";
+#if HW_HAS_TEMPERATURE
+    if (!isnan(lastKnownTempC)) {
+      int fanAutoSpeed = map((int)lastKnownTempC, dynTempMin, dynTempMax, 0, 79);
+      OCR2B = constrain(fanAutoSpeed, 0, 79);
+    } else {
+      OCR2B = 40;
+    }
+#else
+    OCR2B = 40;
+#endif
+    vitesseActuellePourcent = map(OCR2B, 0, 79, 0, 100);
   }
-  applyFanOutput(mode);
 #else
   (void)swdRaw;
 #endif
@@ -884,7 +823,7 @@ void updateCommunication(int swdRaw) {
 #if HW_HAS_BT_HM10
   if (setupIsComplete && isTelemetryActive &&
       ((currentTick - lastTempSendTick) * portTICK_PERIOD_MS >= telemetryIntervalMs)) {
-    sendTelemetryFrame(BT_SERIAL);
+    sendTelemetryTM();
     lastTempSendTick = currentTick;
   }
 #else
